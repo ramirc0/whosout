@@ -118,10 +118,10 @@ static CODED_KINDS: LazyLock<[(Kind, Regex); 4]> = LazyLock::new(|| {
         ),
         (
             Kind::Sick,
-            pattern(r"\bsic\b|\bfamsic\b|\bsick\s+(?:days?|time|hours?|leave)\b|\bout\s+sick\b"),
+            pattern(r"(?:\b|\d)sic\b|\bfamsic\b|\bsick\s+(?:days?|time|hours?|leave)\b|\bout\s+sick\b"),
         ),
-        (Kind::Vacation, pattern(r"\bvac\b|\bvacation\b")),
-        (Kind::Personal, pattern(r"\bpers\b|\bpersonal\b")),
+        (Kind::Vacation, pattern(r"(?:\b|\d)vac\b|\bvacation\b")),
+        (Kind::Personal, pattern(r"(?:\b|\d)pers\b|\bpersonal\b")),
     ]
 });
 static OFF: LazyLock<Regex> = LazyLock::new(|| pattern(r"\boff\b"));
@@ -906,6 +906,16 @@ mod tests {
             read("I will be out Monday 3/28 - Friday 4/1 (40 VAC hours)", date(2022, 3, 16)),
             days(Kind::Vacation, &[(date(2022, 3, 28), date(2022, 4, 1))])
         );
+    }
+
+    #[test]
+    fn a_code_glued_to_its_amount_is_a_kind() {
+        assert_eq!(
+            read("I will be off Thursday and Friday (5/18-5/19; 16VAC) this week", date(2023, 5, 15)),
+            days(Kind::Vacation, &[(date(2023, 5, 18), date(2023, 5, 19))])
+        );
+        assert_eq!(read("Out today, 8PERS", MON_NOV_23), day(Kind::Personal, MON_NOV_23));
+        assert_eq!(read("Taking today off (4sic)", MON_NOV_23), day(Kind::Sick, MON_NOV_23));
     }
 
     #[test]
