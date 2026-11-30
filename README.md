@@ -40,6 +40,11 @@ The data directory also holds `whosout.db`, a SQLite file. Its `absence_days` ta
 * The user who installs the app must be a member of the status channel, and the channel must be public.
 * Docker with Compose, or Rust 1.100 and [just](https://github.com/casey/just).
 
+> [!IMPORTANT]
+> Check that Socket Mode and Event Subscriptions are both switched on in the app's settings, and press "Save Changes" on the Event Subscriptions page.
+> With either one off, nothing fails. The listener still connects and pulls each time Slack replaces the connection, so the calendar runs hours behind the channel.
+> The sign is a listener log where every line reads `connection closed: 0 events acknowledged`.
+
 ### Installing
 
 ```
