@@ -146,7 +146,7 @@ static DAY_PART: LazyLock<Regex> = LazyLock::new(|| {
 });
 static WHOLE_DAY: LazyLock<Regex> = LazyLock::new(|| pattern(r"\bsick\s+day\b"));
 static WEEK: LazyLock<Regex> =
-    LazyLock::new(|| pattern(r"\b(?:all\s+)?(?:of\s+)?(?:(?:for\s+)?the\s+rest\s+of\s+)?(?P<which>this|next|the)\s+week\b"));
+    LazyLock::new(|| pattern(r"\b(?P<whole>all\s+)?(?:of\s+)?(?P<rest>(?:for\s+)?the\s+rest\s+of\s+)?(?P<which>this|next|the)\s+week\b"));
 static ATOM: LazyLock<Regex> = LazyLock::new(|| {
     pattern(&format!(
         r"(?x)
@@ -199,22 +199,28 @@ pub fn read(text: &str, posted: Date) -> Result<Vec<Absence>, Vec<Doubt>> {
         needs_posting_day |= found.name("lead").is_some_and(|lead| lead.as_str().starts_with("in"));
         claims.push((claim, word.range()));
     }
-    let mut days = Days::find(&text, posted, &mut doubts);
+    let weeks = WeekWord::find(&text, posted);
+    let named_monday = weeks
+        .first()
+        .map(|week| week.monday)
+        .filter(|monday| weeks.iter().all(|week| week.monday == *monday));
+    let places_days = weeks.iter().any(|week| week.is_beside_a_day) && !weeks.iter().any(|week| week.is_a_span);
+    let mut days = Days::find(&text, posted, named_monday.filter(|_| places_days), &mut doubts);
     text = blank(&text, days.consumed.iter().cloned());
 
-    let weeks: Vec<_> = WEEK.captures_iter(&text).collect();
-    if let [week] = &weeks[..]
-        && days.consumed.is_empty()
-    {
-        let since_monday = i64::from(posted.weekday().to_monday_zero_offset());
-        let next_monday = posted + (7 - since_monday).days();
-        if &week["which"] == "next" {
-            days.spans = vec![(next_monday, next_monday + 4.days())];
-        } else if since_monday <= 4 {
-            days.spans = vec![(posted, posted + (4 - since_monday).days())];
+    if let Some(monday) = named_monday {
+        let friday = monday + 4.days();
+        let understood = if days.consumed.is_empty() {
+            if posted <= friday {
+                days.spans = vec![(monday.max(posted), friday)];
+            }
+            true
+        } else {
+            places_days && days.spans.iter().all(|&(first, last)| monday <= first && last <= monday + 6.days())
+        };
+        if understood {
+            text = blank(&text, weeks.into_iter().map(|week| week.range));
         }
-        let range = week.get(0).expect("whole match").range();
-        text = blank(&text, [range]);
     }
 
     if WHOLE_DAY.is_match(&whole_text) && claims.iter().all(|(claim, _)| *claim != Part::Half) {
@@ -258,6 +264,37 @@ pub fn read(text: &str, posted: Date) -> Result<Vec<Absence>, Vec<Doubt>> {
     }
 }
 
+/// What may stand between a week word and the day word it places.
+const BESIDE: [char; 5] = [' ', '(', ')', ',', ';'];
+
+/// One mention of a week, such as "this week" or "the rest of the week".
+struct WeekWord {
+    range: std::ops::Range<usize>,
+    monday: Date,
+    /// It claims days itself, as "all this week" does, instead of naming the week of another day word.
+    is_a_span: bool,
+    is_beside_a_day: bool,
+}
+
+impl WeekWord {
+    fn find(text: &str, posted: Date) -> Vec<Self> {
+        let this_monday = posted - i64::from(posted.weekday().to_monday_zero_offset()).days();
+        let found = WEEK.captures_iter(text).map(|week| {
+            let range = week.get(0).expect("whole match").range();
+            let before = text[..range.start].trim_end_matches(BESIDE).len();
+            let after = text.len() - text[range.end..].trim_start_matches(BESIDE).len();
+            let is_next = &week["which"] == "next";
+            Self {
+                monday: if is_next { this_monday + 7.days() } else { this_monday },
+                is_a_span: &week["which"] == "the" || week.name("whole").is_some() || week.name("rest").is_some(),
+                is_beside_a_day: ATOM.find_iter(text).any(|atom| atom.end() == before || atom.start() == after),
+                range,
+            }
+        });
+        found.collect()
+    }
+}
+
 fn blank(text: &str, ranges: impl IntoIterator<Item = std::ops::Range<usize>>) -> String {
     let mut bytes = text.as_bytes().to_vec();
     for range in ranges {
@@ -278,7 +315,7 @@ struct Days {
 }
 
 impl Days {
-    fn find(text: &str, posted: Date, doubts: &mut Vec<Doubt>) -> Self {
+    fn find(text: &str, posted: Date, named_monday: Option<Date>, doubts: &mut Vec<Doubt>) -> Self {
         let mut dated: Vec<(Date, Date)> = Vec::new();
         let mut loose: Vec<(Loose, bool)> = Vec::new();
         let mut consumed: Vec<std::ops::Range<usize>> = Vec::new();
@@ -340,7 +377,7 @@ impl Days {
                 doubts.push(Doubt::UnreadDateWords("next".into()));
             }
             if doubts.is_empty() {
-                dated = loose_days(loose, posted, doubts);
+                dated = loose_days(loose, posted, named_monday, doubts);
             }
             return Self { spans: dated, consumed };
         }
@@ -362,25 +399,31 @@ fn is_span_word(between: &str) -> bool {
 
 /// Turns `today`, `tomorrow` and weekday names into days when the message gives no month and day.
 ///
-/// A weekday name is its next occurrence after the posting day. A message with no day word is the posting day.
-fn loose_days(loose: Vec<(Loose, bool)>, posted: Date, doubts: &mut Vec<Doubt>) -> Vec<(Date, Date)> {
+/// A weekday name falls in the week that starts on `named_monday`. With no such week, it is its next occurrence
+/// after the posting day. A message with no day word is the posting day.
+fn loose_days(loose: Vec<(Loose, bool)>, posted: Date, named_monday: Option<Date>, doubts: &mut Vec<Doubt>) -> Vec<(Date, Date)> {
+    let in_named_week = |weekday: Weekday| named_monday.map(|monday| monday + i64::from(weekday.to_monday_zero_offset()).days());
     let mut spans: Vec<(Date, Date)> = Vec::new();
     for (word, joins_span) in loose {
         let previous = spans.last().copied();
         let day = match word {
             Loose::Relative(day) => day,
             Loose::Named(weekday) if !joins_span && previous.is_some_and(|(_, last)| last.weekday() == weekday) => continue,
-            Loose::Named(weekday) if !joins_span && weekday == posted.weekday() => {
+            Loose::Named(weekday) if in_named_week(weekday).is_some_and(|day| day < posted) => {
+                doubts.push(Doubt::UnreadDateWords("weekday before the posting day".into()));
+                continue;
+            }
+            Loose::Named(weekday) if named_monday.is_none() && !joins_span && weekday == posted.weekday() => {
                 doubts.push(Doubt::UnreadDateWords("weekday of the posting day".into()));
                 continue;
             }
-            Loose::Named(weekday) => {
+            Loose::Named(weekday) => in_named_week(weekday).unwrap_or_else(|| {
                 let after = previous.filter(|_| joins_span).map_or(posted, |(first, _)| first);
                 (1..=7)
                     .map(|ahead| after + ahead.days())
                     .find(|day| day.weekday() == weekday)
                     .expect("a weekday recurs within 7 days")
-            }
+            }),
         };
         match spans.last_mut() {
             Some(span) if joins_span => span.1 = day,
@@ -687,6 +730,39 @@ mod tests {
             read("I will be out Wed - Fri", date(2026, 6, 1)),
             days(Kind::Out, &[(date(2026, 6, 3), date(2026, 6, 5))])
         );
+    }
+
+    #[test]
+    fn a_weekday_in_a_named_week_falls_in_that_week() {
+        let (monday, wednesday, friday) = (date(2026, 11, 30), date(2026, 12, 2), date(2026, 12, 4));
+        assert_eq!(
+            read(
+                "Hi everyone. My partner is traveling for work this week so I will be WFH Mon, Wed, & Fri this week.",
+                monday
+            ),
+            days(Kind::Remote, &[(monday, monday), (wednesday, wednesday), (friday, friday)])
+        );
+        assert_eq!(
+            read("WFH Tue and Thu of next week", friday),
+            days(
+                Kind::Remote,
+                &[(date(2026, 12, 8), date(2026, 12, 8)), (date(2026, 12, 10), date(2026, 12, 10))]
+            )
+        );
+        assert_eq!(
+            read("I will be out Wed - Fri next week", wednesday),
+            days(Kind::Out, &[(date(2026, 12, 9), date(2026, 12, 11))])
+        );
+        assert_eq!(read("VAC 12/4 this week", monday), day(Kind::Vacation, friday));
+        assert_eq!(
+            read("WFH Monday this week", wednesday).unwrap_err(),
+            [Doubt::UnreadDateWords("weekday before the posting day".into())]
+        );
+        assert!(read("VAC 12/15 this week", monday).is_err());
+        assert!(read("WFH Friday this week and Monday next week", monday).is_err());
+        assert!(read("I'm taking Thursday and the rest of the week off", wednesday).is_err());
+        assert!(read("Taking a sick day today. Sorry to everyone I met this week", wednesday).is_err());
+        assert!(read("I will be on vacation Monday afternoon, then at a conference next week", friday).is_err());
     }
 
     #[test]
